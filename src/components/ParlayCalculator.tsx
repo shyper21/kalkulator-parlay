@@ -2,6 +2,7 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertCircle,
   Calculator,
   Check,
   ChevronDown,
@@ -12,6 +13,7 @@ import {
   Radio,
   RotateCcw,
   Sun,
+  X,
 } from "lucide-react";
 import type {
   LiveMatchInfo,
@@ -74,6 +76,7 @@ export function ParlayCalculator() {
   const [autoRefresh, setAutoRefresh] = useState(false);
   const [lastLiveCheck, setLastLiveCheck] = useState<string | null>(null);
   const [liveError, setLiveError] = useState<string | null>(null);
+  const [missingStakeNotice, setMissingStakeNotice] = useState(false);
   const [copied, setCopied] = useState(false);
 
   const legsRef = useRef(legs);
@@ -106,6 +109,7 @@ export function ParlayCalculator() {
   };
 
   const handleStakeInputChange = (val: string) => {
+    setMissingStakeNotice(false);
     if (stakeMode === "idr") {
       const digits = val.replace(/[^\d]/g, "");
       const num = digits ? parseInt(digits, 10) : 0;
@@ -120,6 +124,7 @@ export function ParlayCalculator() {
   };
 
   const handleSelectChip = (value: number) => {
+    setMissingStakeNotice(false);
     setStakeNum(value);
     setStakeRaw(
       stakeMode === "idr" ? formatPlainNumber(value, "idr") : value.toFixed(2)
@@ -159,6 +164,7 @@ export function ParlayCalculator() {
     setAutoRefresh(false);
     setLastLiveCheck(null);
     setLiveError(null);
+    setMissingStakeNotice(false);
   };
 
   const handleApplyTicket = (ticket: ParsedTicket) => {
@@ -171,6 +177,7 @@ export function ParlayCalculator() {
       setLegs(newLegs);
     }
     if (ticket.stake !== undefined && ticket.stake > 0) {
+      setMissingStakeNotice(false);
       // If stake < 1000 (like 50.00 from sportsbook bill), auto-switch to Credit mode so it matches bill!
       if (ticket.stake < 1000) {
         setStakeMode("credit");
@@ -181,6 +188,8 @@ export function ParlayCalculator() {
         setStakeNum(ticket.stake);
         setStakeRaw(formatPlainNumber(ticket.stake, "idr"));
       }
+    } else {
+      setMissingStakeNotice(true);
     }
     setTicketMeta({
       ticketNo: ticket.ticketNo,
@@ -536,6 +545,40 @@ export function ParlayCalculator() {
                   </button>
                 ))}
               </div>
+
+              {missingStakeNotice && (
+                <div
+                  id="missing-stake-notice"
+                  className="warning-box"
+                  style={{
+                    marginTop: 10,
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                  }}
+                >
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    <AlertCircle size={15} style={{ flexShrink: 0 }} />
+                    Nilai bet belum ada di tiket — silakan isi manual di kolom di atas.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setMissingStakeNotice(false)}
+                    aria-label="Tutup notifikasi nilai bet"
+                    style={{
+                      background: "none",
+                      border: "none",
+                      color: "inherit",
+                      cursor: "pointer",
+                      padding: 2,
+                      display: "inline-flex",
+                    }}
+                  >
+                    <X size={14} />
+                  </button>
+                </div>
+              )}
             </div>
 
             {/* Hero Net Result */}

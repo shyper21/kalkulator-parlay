@@ -129,7 +129,7 @@ export function LegCard({
       </div>
 
       {/* Metadata Badges from Scanned Ticket */}
-      {(hasMarketData || leg.league || leg.kickoff) && (
+      {(hasMarketData || leg.league || leg.kickoff || leg.betScore) && (
         <div className="leg-meta-pills">
           {leg.period === "HT" && <span className="meta-pill accent">Babak 1 (HT)</span>}
           {leg.isCorners && <span className="meta-pill warn">Corners</span>}
@@ -138,6 +138,11 @@ export function LegCard({
             <span className="meta-pill">
               Pilih: <strong>{leg.pick}</strong>
               {leg.line !== null && leg.line !== undefined ? ` (${leg.line})` : ""}
+            </span>
+          )}
+          {leg.betScore && (
+            <span className="meta-pill mono" title="Skor saat taruhan dipasang">
+              Skor bet: {leg.betScore}
             </span>
           )}
           {leg.league && <span className="meta-pill">{leg.league}</span>}

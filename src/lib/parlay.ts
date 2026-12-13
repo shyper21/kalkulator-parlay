@@ -39,6 +39,7 @@ export interface ParlayLeg {
   isCorners?: boolean;
   pick?: string;
   line?: number | null;
+  betScore?: string;
   odds: string;
   status: LegStatus;
   liveInfo?: LiveMatchInfo | null;
@@ -50,8 +51,10 @@ export interface ParsedTicket {
   statedOdds?: number;
   legs: Omit<ParlayLeg, "id">[];
   rawText?: string;
-  engine: "tesseract" | "gemini" | "openai";
+  engine: "tesseract" | "local" | "openrouter" | "gemini" | "openai";
+  modelUsed?: string;
   warnings: string[];
+  confident?: boolean;
 }
 
 export interface StatusMeta {

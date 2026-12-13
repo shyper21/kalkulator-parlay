@@ -2,6 +2,7 @@
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
+  AlertCircle,
   Camera,
   CheckCircle2,
   ClipboardPaste,
@@ -32,14 +33,17 @@ export function BillScanner({ onApplyTicket }: BillScannerProps) {
   const [parsedTicket, setParsedTicket] = useState<ParsedTicket | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [pastedText, setPastedText] = useState("");
-  const [aiProvider, setAiProvider] = useState<string | null>(null);
+  const [aiInfo, setAiInfo] = useState<{
+    provider: string | null;
+    model: string | null;
+  }>({ provider: null, model: null });
 
   useEffect(() => {
     fetch("/api/ocr")
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
         if (data?.aiAvailable && data?.provider) {
-          setAiProvider(data.provider);
+          setAiInfo({ provider: data.provider, model: data.model || null });
         }
       })
       .catch(() => {});
@@ -56,9 +60,13 @@ export function BillScanner({ onApplyTicket }: BillScannerProps) {
       const originalDataUrl = await blobToDataUrl(file);
       setPreviewUrl(originalDataUrl);
 
-      // 1. Try server-side AI Vision if configured on Vercel
-      setProgress(22);
-      setProgressLabel("Memeriksa mesin AI Vision...");
+      // 1. Hybrid: Try server-side AI Vision first (OpenRouter free / Gemini / OpenAI)
+      setProgress(24);
+      setProgressLabel(
+        aiInfo.provider === "openrouter"
+          ? "Memindai foto dengan OpenRouter Gratis..."
+          : "Memeriksa mesin AI Vision..."
+      );
       const apiRes = await fetch("/api/ocr", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -77,11 +85,11 @@ export function BillScanner({ onApplyTicket }: BillScannerProps) {
       }
 
       // 2. Fallback: High-contrast 3x upscaled local Tesseract OCR in browser (100% free!)
-      setProgress(30);
+      setProgress(34);
       setProgressLabel("Meningkatkan ketajaman gambar (3x upscale)...");
       const enhancedDataUrl = await preprocessImageForOcr(file);
 
-      setProgress(42);
+      setProgress(44);
       setProgressLabel("Memuat mesin OCR lokal (Tesseract)...");
       const { createWorker } = await import("tesseract.js");
       const worker = await createWorker("eng", 1, {
@@ -89,7 +97,9 @@ export function BillScanner({ onApplyTicket }: BillScannerProps) {
           if (m.status === "recognizing text" && typeof m.progress === "number") {
             const pct = Math.round(45 + m.progress * 50);
             setProgress(pct);
-            setProgressLabel(`Membaca teks & angka odds (${Math.round(m.progress * 100)}%)...`);
+            setProgressLabel(
+              `Membaca teks & angka odds (${Math.round(m.progress * 100)}%)...`
+            );
           }
         },
       });
@@ -113,7 +123,7 @@ export function BillScanner({ onApplyTicket }: BillScannerProps) {
     } finally {
       setScanning(false);
     }
-  }, []);
+  }, [aiInfo.provider]);
 
   // Global Ctrl+V paste screenshot support
   useEffect(() => {
@@ -152,12 +162,53 @@ export function BillScanner({ onApplyTicket }: BillScannerProps) {
     }
   };
 
-  const handleParseManualText = () => {
-    if (!pastedText.trim()) return;
+  // Hybrid text extraction: instant local parse for known formats, automatic AI fallback for new/unfamiliar formats
+  const handleParseManualText = async () => {
+    const trimmed = pastedText.trim();
+    if (!trimmed) return;
     setErrorMsg(null);
     setPreviewUrl(null);
-    const parsed = parseParlaySlipText(pastedText, "tesseract");
-    setParsedTicket(parsed);
+
+    const localParsed = parseParlaySlipText(trimmed, "local");
+    if (localParsed.confident) {
+      setParsedTicket(localParsed);
+      return;
+    }
+
+    // Format not confidently recognized locally -> try Hybrid AI (OpenRouter :free / Gemini / OpenAI)
+    if (aiInfo.provider) {
+      setScanning(true);
+      setProgress(40);
+      setProgressLabel(
+        `Format teks baru terdeteksi — menganalisis lewat ${
+          aiInfo.provider === "openrouter"
+            ? "OpenRouter Gratis"
+            : aiInfo.provider.toUpperCase()
+        }...`
+      );
+      try {
+        const res = await fetch("/api/ocr", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ rawText: trimmed }),
+        });
+        if (res.ok) {
+          const json = await res.json();
+          if (!json.fallbackToClientOcr && json.ticket?.legs?.length > 0) {
+            setProgress(100);
+            setParsedTicket(json.ticket as ParsedTicket);
+            setScanning(false);
+            return;
+          }
+        }
+      } catch {
+        // Fall through to local result
+      } finally {
+        setScanning(false);
+      }
+    }
+
+    setParsedTicket(localParsed);
   };
 
   const handleApply = () => {
@@ -165,6 +216,22 @@ export function BillScanner({ onApplyTicket }: BillScannerProps) {
     onApplyTicket(parsedTicket);
     setParsedTicket(null);
   };
+
+  const getEngineBadgeLabel = (ticket: ParsedTicket): string => {
+    if (ticket.engine === "local") return "Parser Lokal (Instan)";
+    if (ticket.engine === "tesseract") return "OCR Lokal";
+    if (ticket.engine === "openrouter") {
+      return `OpenRouter Gratis${ticket.modelUsed ? ` (${ticket.modelUsed})` : ""}`;
+    }
+    return `AI ${ticket.engine.toUpperCase()}`;
+  };
+
+  const subtitleText =
+    aiInfo.provider === "openrouter"
+      ? `Mode Hybrid aktif • OpenRouter Gratis (${aiInfo.model || "openrouter/free"}) untuk foto & format baru.`
+      : aiInfo.provider
+      ? `Mode Hybrid aktif • AI Vision (${aiInfo.provider.toUpperCase()}) + parser lokal instan.`
+      : "Mode Hybrid (OCR Lokal Gratis) • Tambahkan OPENROUTER_API_KEY di Vercel untuk AI Vision gratis.";
 
   return (
     <section className="card" aria-label="Scan Foto Bill Tiket Parlay">
@@ -174,12 +241,8 @@ export function BillScanner({ onApplyTicket }: BillScannerProps) {
             <ScanLine size={20} />
           </div>
           <div>
-            <h2 className="card-title">Scan Foto Bill Tiket Parlay (Auto OCR)</h2>
-            <p className="card-subtitle">
-              {aiProvider
-                ? `Mode AI Vision (${aiProvider.toUpperCase()}) aktif • Mendukung screenshot & foto HP.`
-                : "OCR lokal gratis aktif (otomatis upscale & deteksi format SBOBET/SABA/CMD)."}
-            </p>
+            <h2 className="card-title">Scan Foto Bill &amp; Tempel Teks Parlay</h2>
+            <p className="card-subtitle">{subtitleText}</p>
           </div>
         </div>
 
@@ -250,17 +313,19 @@ export function BillScanner({ onApplyTicket }: BillScannerProps) {
       ) : (
         <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
           <textarea
+            id="paste-ticket-textarea"
             className="paste-area"
-            placeholder="Tempel teks salinan tiket parlay di sini (contoh: Taruhan: 50.00, Tim A -vs- Tim B, @2.04 Berjalan)..."
+            placeholder="Tempel teks salinan tiket parlay di sini (mendukung format Parlay Ref No / h 2.25 @ 1.45 / WON maupun format Sepak Bola / @2.95 Berjalan)..."
             value={pastedText}
             onChange={(e) => setPastedText(e.target.value)}
           />
           <div style={{ display: "flex", justifyContent: "flex-end" }}>
             <button
               type="button"
+              id="btn-parse-text"
               className="btn btn-primary btn-sm"
               onClick={handleParseManualText}
-              disabled={!pastedText.trim()}
+              disabled={!pastedText.trim() || scanning}
             >
               <ClipboardPaste size={14} />
               Ekstrak Teks Tiket
@@ -293,21 +358,19 @@ export function BillScanner({ onApplyTicket }: BillScannerProps) {
       {parsedTicket && !scanning && (
         <div className="ocr-preview">
           <div className="ocr-preview-head">
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
               <CheckCircle2 size={17} style={{ color: "var(--success)" }} />
               <span style={{ fontSize: "0.84rem", fontWeight: 700 }}>
                 Terdeteksi {parsedTicket.legs.length} Partai
                 {parsedTicket.ticketNo ? ` • ${parsedTicket.ticketNo}` : ""}
               </span>
               <span className="meta-pill accent">
-                {parsedTicket.engine === "tesseract" ? (
+                {parsedTicket.engine === "tesseract" || parsedTicket.engine === "local" ? (
                   <FileText size={11} style={{ display: "inline", marginRight: 4 }} />
                 ) : (
                   <Sparkles size={11} style={{ display: "inline", marginRight: 4 }} />
                 )}
-                {parsedTicket.engine === "tesseract"
-                  ? "OCR Lokal"
-                  : `AI ${parsedTicket.engine.toUpperCase()}`}
+                {getEngineBadgeLabel(parsedTicket)}
               </span>
             </div>
             <button
@@ -320,6 +383,18 @@ export function BillScanner({ onApplyTicket }: BillScannerProps) {
               Tutup
             </button>
           </div>
+
+          {parsedTicket.stake === undefined && (
+            <div
+              className="warning-box"
+              style={{ display: "flex", alignItems: "center", gap: 7 }}
+            >
+              <AlertCircle size={15} style={{ flexShrink: 0 }} />
+              <span>
+                Nilai bet tidak tercantum di tiket ini — setelah diterapkan, silakan isi manual di kolom <strong>Nilai Bet</strong>.
+              </span>
+            </div>
+          )}
 
           {parsedTicket.warnings.length > 0 && (
             <div className="warning-box">
@@ -360,12 +435,33 @@ export function BillScanner({ onApplyTicket }: BillScannerProps) {
                     leg.status;
                   return (
                     <div key={i} className="ocr-leg-row">
-                      <div style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      <div
+                        style={{
+                          minWidth: 0,
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
                         <strong>{i + 1}.</strong>{" "}
                         {leg.name || `Partai ${i + 1}`}
-                        {leg.pick ? ` (${leg.pick}${leg.line !== null && leg.line !== undefined ? ` ${leg.line}` : ""})` : ""}
+                        {leg.pick
+                          ? ` (${leg.pick}${
+                              leg.line !== null && leg.line !== undefined
+                                ? ` ${leg.line}`
+                                : ""
+                            })`
+                          : ""}
+                        {leg.betScore ? ` [${leg.betScore}]` : ""}
                       </div>
-                      <span className="mono" style={{ fontWeight: 700, color: "var(--primary)", flexShrink: 0 }}>
+                      <span
+                        className="mono"
+                        style={{
+                          fontWeight: 700,
+                          color: "var(--primary)",
+                          flexShrink: 0,
+                        }}
+                      >
                         @{leg.odds} · {statusLabel}
                       </span>
                     </div>
@@ -373,7 +469,15 @@ export function BillScanner({ onApplyTicket }: BillScannerProps) {
                 })}
               </div>
 
-              <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 10, marginTop: 4 }}>
+              <div
+                style={{
+                  display: "flex",
+                  flexWrap: "wrap",
+                  alignItems: "center",
+                  gap: 10,
+                  marginTop: 4,
+                }}
+              >
                 <button
                   type="button"
                   id="btn-apply-ocr"

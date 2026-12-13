@@ -2,16 +2,20 @@ import type { LegStatus, MarketType, ParlayLeg, ParsedTicket } from "./parlay";
 import { inferMarketType } from "./settlement";
 
 const STATUS_REGEX =
-  /\b(berjalan|running|live|menang\s*(?:1\/2|setengah|half)|win\s*half|kalah\s*(?:1\/2|setengah|half)|lose\s*half|menang|won|win|kalah|lost|lose|seri|draw|void|refund)\b/i;
+  /\b(half\s*(?:won|win)|(?:won|win)\s*half|menang\s*(?:1\/2|setengah|half)|half\s*(?:lost|lose)|(?:lost|lose)\s*half|kalah\s*(?:1\/2|setengah|half)|berjalan|running|live|pending|waiting|menang|won|win|kalah|lost|lose|seri|draw|void|refund|push|cancelled)\b/i;
 
 function mapStatusText(text: string): LegStatus {
   const lower = text.toLowerCase();
-  if (/berjalan|running|live/.test(lower)) return "running";
-  if (/menang\s*(1\/2|setengah|half)|win\s*half/.test(lower)) return "win_half";
-  if (/kalah\s*(1\/2|setengah|half)|lose\s*half/.test(lower)) return "lose_half";
+  if (/half\s*(won|win)|(won|win)\s*half|menang\s*(1\/2|setengah|half)/.test(lower)) {
+    return "win_half";
+  }
+  if (/half\s*(lost|lose)|(lost|lose)\s*half|kalah\s*(1\/2|setengah|half)/.test(lower)) {
+    return "lose_half";
+  }
+  if (/berjalan|running|live|pending|waiting/.test(lower)) return "running";
   if (/menang|\bwon\b|\bwin\b/.test(lower)) return "win";
   if (/kalah|\blost\b|\blose\b/.test(lower)) return "lose";
-  if (/seri|\bdraw\b|\bvoid\b|refund/.test(lower)) return "draw";
+  if (/seri|\bdraw\b|\bvoid\b|refund|push|cancelled/.test(lower)) return "draw";
   return "running";
 }
 
@@ -40,17 +44,18 @@ function preprocessLines(rawText: string): string[] {
     // Skip obvious mobile browser header/footer noise
     if (/^(about:blank|\[a|19\.\d{2}|=\s*oo)/i.test(line)) continue;
 
-    // Join wrapped team line right after a `-vs-` line if next line doesn't look like ALL CAPS league or date
+    // Join wrapped team line right after a `-vs-` line (specific to Indonesian mobile bill wrap)
     if (
       merged.length > 0 &&
       /-vs-/i.test(merged[merged.length - 1]) &&
-      !/^[A-Z0-9\s\-()./]+$/.test(line) &&
+      !/^(soccer|football|basket|tennis)\b/i.test(line) &&
+      !/^[A-Z0-9\s\-*()./]+$/.test(line) &&
       !/^\d{1,2}\/\d{1,2}\s+\d{1,2}:\d{2}/.test(line) &&
+      !/^\d{1,2}\s*:\s*\d{1,2}$/.test(line) &&
       !STATUS_REGEX.test(line) &&
-      !/@\d/.test(line)
+      !/@\s*\d/.test(line)
     ) {
       const prev = merged[merged.length - 1];
-      // If previous ended mid-word (e.g. "HT-Racin" + "g Santander"), join without space
       const needsNoSpace = /[a-z]$/i.test(prev) && /^[a-z]\s/i.test(line);
       merged[merged.length - 1] = needsNoSpace
         ? `${prev}${line}`
@@ -64,22 +69,49 @@ function preprocessLines(rawText: string): string[] {
 }
 
 interface ExtractedOddsLine {
+  prefix?: string;
   odds: string;
   line: number | null;
   status?: LegStatus;
 }
 
 function parseOddsLine(line: string): ExtractedOddsLine | null {
-  // Primary pattern: optional handicap/OU line followed by @odds (or garbled ©odds)
-  // Examples: "@2.95 Berjalan", "-3 @2.21 Berjalan", "0 @2.04 Berjalan", "-0.75 @2.00 Berjalan", "-1@1.93 Berjalan"
+  // Primary pattern: optional prefix (`h`, `a`, `o`, `u`, `Over`, `Under`),
+  // optional handicap/OU line, followed by `@` (or garbled `©`/`®`) and decimal odds.
+  // Examples:
+  //   "h 2.25 @ 1.45"
+  //   "@2.95 Berjalan"
+  //   "-3 @2.21 Berjalan"
+  //   "0 @2.04 Berjalan"
+  //   "-0.75 @2.00 Berjalan"
+  //   "-1@1.93 Berjalan"
   const m = line.match(
-    /(?:([+\-−–—~“”"]?\s*\d+(?:[.,]\d{1,2})?)\s*)?[@©®]\s*(\d+[.,]\d{2,3})/
+    /^(?:([a-zA-Z]+)\s+)?(?:([+\-−–—~“”"]?\s*\d+(?:[.,]\d{1,2})?)\s*)?[@©®]\s*(\d+[.,]\d{2,3})/
   );
   if (m) {
-    const lineNum = m[1] ? cleanLineNumber(m[1].replace(/\s+/g, "")) : null;
-    const odds = m[2].replace(",", ".");
+    const prefix = m[1] ? m[1].trim() : undefined;
+    const lineNum = m[2] ? cleanLineNumber(m[2].replace(/\s+/g, "")) : null;
+    const odds = m[3].replace(",", ".");
     const stMatch = line.match(STATUS_REGEX);
     return {
+      prefix,
+      odds,
+      line: lineNum,
+      status: stMatch ? mapStatusText(stMatch[1]) : undefined,
+    };
+  }
+
+  // Fallback for `@odds` occurring later in a line (e.g. "Besar -2.5 @1.85 Berjalan")
+  const mAny = line.match(
+    /(?:([+\-−–—~“”"]?\s*\d+(?:[.,]\d{1,2})?)\s*)?[@©®]\s*(\d+[.,]\d{2,3})/
+  );
+  if (mAny) {
+    const lineNum = mAny[1] ? cleanLineNumber(mAny[1].replace(/\s+/g, "")) : null;
+    const odds = mAny[2].replace(",", ".");
+    const stMatch = line.match(STATUS_REGEX);
+    const before = line.slice(0, mAny.index || 0).trim();
+    return {
+      prefix: before || undefined,
       odds,
       line: lineNum,
       status: stMatch ? mapStatusText(stMatch[1]) : undefined,
@@ -109,17 +141,82 @@ function parseOddsLine(line: string): ExtractedOddsLine | null {
   return null;
 }
 
+function isStandaloneStatusLine(line: string): { status: LegStatus; kickoff?: string } | null {
+  // Matches lines starting with status keyword, e.g.:
+  // "WON 13-Dec-2026 00:00:00", "HALF WON 13-Dec-2026 00:00:00", "DRAW 13-Dec-2026 00:00:00", "RUNNING", "LOSE"
+  const m = line.match(
+    /^(half\s*(?:won|win)|(?:won|win)\s*half|menang\s*(?:1\/2|setengah|half)|half\s*(?:lost|lose)|(?:lost|lose)\s*half|kalah\s*(?:1\/2|setengah|half)|berjalan|running|live|pending|waiting|menang|won|win|kalah|lost|lose|seri|draw|void|refund|push|cancelled)(?:\s+(.*))?$/i
+  );
+  if (!m) return null;
+  const status = mapStatusText(m[1]);
+  const rest = (m[2] || "").trim();
+  const kickoff =
+    /\d{1,2}[-/][A-Za-z0-9]{2,3}[-/]\d{2,4}|\d{1,2}\/\d{1,2}\s+\d{1,2}:\d{2}/.test(rest)
+      ? rest
+      : undefined;
+  return { status, kickoff };
+}
+
+function isMarketHeaderLine(line: string): boolean {
+  return /^(?:sepak\s*bola|football|soccer|basket|over\s*\/?\s*under|overunder|handicap|asian\s*handicap|1x2|besar\s*\/?\s*kecil|babak\s*pertama|first\s*half|odd\s*\/?\s*even|moneyline|mix\s*parlay)\b/i.test(
+    line
+  );
+}
+
+function extractLeagueName(line: string): string | null {
+  // Format 2: "Soccer *ENGLISH PREMIER LEAGUE", "Soccer FRANCE LIGUE 1", "Soccer *GERMANY-BUNDESLIGA I"
+  const sportPrefix = line.match(/^(?:soccer|football|basketball)\s+\*?\s*(.+)$/i);
+  if (sportPrefix && !/\bvs\b|-vs-|\/|\@/i.test(sportPrefix[1])) {
+    return sportPrefix[1].replace(/^\*+/, "").trim();
+  }
+
+  // Format 1: ALL CAPS league line e.g. "ENGLISH PREMIER LEAGUE", "SPAIN PRIMERA LALIGA - CORNERS"
+  if (
+    line.length >= 5 &&
+    line === line.toUpperCase() &&
+    /[A-Z]{3,}/.test(line) &&
+    !/^HT\.?\d?$/i.test(line) &&
+    !STATUS_REGEX.test(line)
+  ) {
+    return line.replace(/^\*+/, "").trim();
+  }
+
+  return null;
+}
+
+function resolvePrefixPick(
+  prefix: string | undefined,
+  marketType: MarketType,
+  homeTeam: string,
+  awayTeam: string
+): string | undefined {
+  if (!prefix) return undefined;
+  const p = prefix.toLowerCase();
+  if (marketType === "over_under") {
+    if (p === "h" || p === "o" || p === "over" || p === "besar") return "Over";
+    if (p === "a" || p === "u" || p === "under" || p === "kecil") return "Under";
+  }
+  if (marketType === "handicap" || marketType === "1x2") {
+    if (p === "h" || p === "home" || p === "1") return homeTeam || "Home";
+    if (p === "a" || p === "away" || p === "2") return awayTeam || "Away";
+    if (p === "d" || p === "x" || p === "draw") return "Draw";
+  }
+  return prefix;
+}
+
 function cleanTeamDisplay(team: string): string {
   return team.replace(/\s+/g, " ").trim();
 }
 
 /**
- * Parses Indonesian / Asian sportsbook Mix Parlay tickets (e.g. SBOBET, SABA, CMD368, Nova88)
- * as well as generic parlay slips into structured calculator legs.
+ * Parses multi-format Mix Parlay tickets:
+ * - Format A (Indonesian sportsbook screenshot/text): Market -> Home -vs- Away -> League -> Pick -> Line @Odds Status
+ * - Format B (English copy-paste / SABA / SBOBET): `h 2.25 @ 1.45` -> `OverUnder` -> `Home vs Away` -> `Soccer *LEAGUE` -> `0:0` -> `WON 13-Dec-2026 ...`
+ * - Generic fallback for arbitrary `@odds` slips.
  */
 export function parseParlaySlipText(
   rawText: string,
-  engine: ParsedTicket["engine"] = "tesseract"
+  engine: ParsedTicket["engine"] = "local"
 ): ParsedTicket {
   const warnings: string[] = [];
   const lines = preprocessLines(rawText);
@@ -129,15 +226,16 @@ export function parseParlaySlipText(
   let statedOdds: number | undefined;
 
   for (const line of lines.slice(0, 12)) {
-    const noMatch = line.match(/(?:NO|ID|REF)\s*[:#]?\s*([A-Z0-9-]{6,})/i);
+    const noMatch = line.match(
+      /(?:Parlay\s*Ref\s*No|Ref\s*No|Ticket\s*No|NO|ID|REF)\s*[:#]?\s*([A-Z0-9-]{6,})/i
+    );
     if (noMatch && !ticketNo) ticketNo = noMatch[1].trim();
 
     const stakeMatch = line.match(
-      /(?:Taruhan|Stake|Bet|Jumlah\s*Bet|Nominal)\s*[:.]?\s*(?:Rp\.?\s*)?([\d.,]+)/i
+      /(?:Taruhan|Stake|Bet\s*Amount|Jumlah\s*Bet|Nominal|Bet)\s*[:.]?\s*(?:Rp\.?\s*)?([\d.,]+)/i
     );
     if (stakeMatch && stake === undefined) {
       const rawNum = stakeMatch[1];
-      // Distinguish "50.00" (decimal) vs "50.000" (thousands separator)
       let parsedStake: number;
       if (/^\d{1,3}(?:\.\d{3})+$/.test(rawNum)) {
         parsedStake = parseFloat(rawNum.replace(/\./g, ""));
@@ -158,7 +256,7 @@ export function parseParlaySlipText(
     }
   }
 
-  // Split into leg blocks using `-vs-` or ` vs ` match lines as anchors
+  // Find every match line (`Team A -vs- Team B` or `Team A vs Team B`)
   const vsIndices: number[] = [];
   lines.forEach((line, idx) => {
     if (/\s(?:-vs-|vs\.?)\s/i.test(line)) {
@@ -167,52 +265,111 @@ export function parseParlaySlipText(
   });
 
   const legs: Omit<ParlayLeg, "id">[] = [];
+  let missingOddsCount = 0;
 
   if (vsIndices.length > 0) {
     for (let b = 0; b < vsIndices.length; b++) {
       const vsIdx = vsIndices[b];
-      const prevEnd = b > 0 ? vsIndices[b - 1] + 1 : 0;
-      const nextStart =
-        b + 1 < vsIndices.length ? vsIndices[b + 1] - 1 : lines.length;
+      const prevVsIdx = b > 0 ? vsIndices[b - 1] : -1;
+      const nextVsIdx = b + 1 < vsIndices.length ? vsIndices[b + 1] : lines.length;
 
       const matchLine = lines[vsIdx];
       const parts = matchLine.split(/\s*(?:-vs-|\bvs\.?\b)\s*/i);
       const homeTeam = cleanTeamDisplay(parts[0] || "");
       const awayTeam = cleanTeamDisplay(parts[1] || "");
 
-      // Look 1-2 lines above for market label (e.g., "Sepak Bola / Babak pertama 1X2")
       let marketLabel = "";
-      for (let k = vsIdx - 1; k >= Math.max(prevEnd, vsIdx - 2); k--) {
-        if (/sepak\s*bola|football|soccer|basket|handicap|besar|kecil|1x2|over|under|babak/i.test(lines[k])) {
-          marketLabel = lines[k]
-            .replace(/^sepak\s*bola\s*\/?\s*/i, "")
-            .replace(/^football\s*\/?\s*/i, "")
-            .trim();
-          break;
-        }
-      }
-
-      // Scan lines below matchLine until next block
       let league = "";
       let kickoff = "";
       let pick = "";
+      let betScore: string | undefined;
       let lineVal: number | null = null;
       let odds = "";
       let status: LegStatus = "running";
+      let statusExplicit = false;
+      let oddsFromAbove = false;
+      let abovePrefix: string | undefined;
 
-      for (let k = vsIdx + 1; k < nextStart; k++) {
+      // 1. Inspect up to 3 lines ABOVE vsIdx (stopping if we hit prev leg's status/score/league)
+      for (let k = vsIdx - 1; k >= Math.max(prevVsIdx + 1, vsIdx - 3); k--) {
         const cur = lines[k];
-        // Stop if we hit the timestamp of the NEXT bet item (e.g. "11/27 20:38:17")
+        if (isStandaloneStatusLine(cur)) break;
+        if (/^\d{1,2}\s*:\s*\d{1,2}$/.test(cur)) break;
+        if (/^\d{1,2}\/\d{1,2}\s+\d{2}:\d{2}:\d{2}/.test(cur)) break;
+        if (/(?:Parlay\s*Ref\s*No|Mode:|Taruhan:|Odds:|NO:)/i.test(cur)) break;
+
+        if (!odds) {
+          const parsedAbove = parseOddsLine(cur);
+          if (parsedAbove) {
+            odds = parsedAbove.odds;
+            if (parsedAbove.line !== null) lineVal = parsedAbove.line;
+            if (parsedAbove.status) {
+              status = parsedAbove.status;
+              statusExplicit = true;
+            }
+            abovePrefix = parsedAbove.prefix;
+            oddsFromAbove = true;
+            continue;
+          }
+        }
+
+        if (!marketLabel && isMarketHeaderLine(cur)) {
+          marketLabel = cur
+            .replace(/^sepak\s*bola\s*\/?\s*/i, "")
+            .replace(/^football\s*\/?\s*/i, "")
+            .trim();
+          continue;
+        }
+      }
+
+      // 2. Inspect lines BELOW vsIdx until next leg starts
+      for (let k = vsIdx + 1; k < nextVsIdx; k++) {
+        const cur = lines[k];
+
+        // Stop if we hit the timestamp header of the next bet item (e.g. "11/27 20:38:17")
         if (/\d{1,2}\/\d{1,2}\s+\d{2}:\d{2}:\d{2}/.test(cur)) break;
-        // Stop if next line is the next sport header
+        // Stop if we hit next sport header ("Sepak Bola / ...")
         if (/^sepak\s*bola\b/i.test(cur)) break;
 
-        // Check odds line first
-        const parsedOdds = parseOddsLine(cur);
-        if (parsedOdds) {
-          odds = parsedOdds.odds;
-          if (parsedOdds.line !== null) lineVal = parsedOdds.line;
-          if (parsedOdds.status) status = parsedOdds.status;
+        // If we ALREADY parsed odds from ABOVE, hitting a new `@odds` or market header means NEXT leg started!
+        if (oddsFromAbove) {
+          if (/@\s*\d/.test(cur)) break;
+          if (isMarketHeaderLine(cur) && !/^(soccer|football)\s+/i.test(cur)) break;
+        }
+
+        // Standalone status line (e.g. "WON 13-Dec-2026 00:00:00", "HALF WON ...", "DRAW ...")
+        const standaloneStatus = isStandaloneStatusLine(cur);
+        if (standaloneStatus) {
+          status = standaloneStatus.status;
+          statusExplicit = true;
+          if (standaloneStatus.kickoff && !kickoff) {
+            kickoff = standaloneStatus.kickoff;
+          }
+          // In Format B, status line is always the last line of this leg
+          if (oddsFromAbove) break;
+          continue;
+        }
+
+        // Odds line below match (Format A)
+        if (!odds) {
+          const parsedBelow = parseOddsLine(cur);
+          if (parsedBelow) {
+            odds = parsedBelow.odds;
+            if (parsedBelow.line !== null) lineVal = parsedBelow.line;
+            if (parsedBelow.status) {
+              status = parsedBelow.status;
+              statusExplicit = true;
+            }
+            if (parsedBelow.prefix && !pick) {
+              pick = parsedBelow.prefix;
+            }
+            continue;
+          }
+        }
+
+        // Score at bet placement (e.g. "0:0", "2:1")
+        if (/^\d{1,2}\s*:\s*\d{1,2}$/.test(cur)) {
+          betScore = cur.replace(/\s+/g, "");
           continue;
         }
 
@@ -223,21 +380,17 @@ export function parseParlaySlipText(
           continue;
         }
 
-        // League line (mostly uppercase letters & spaces, e.g. ENGLISH PREMIER LEAGUE)
-        if (
-          !league &&
-          cur.length >= 5 &&
-          cur === cur.toUpperCase() &&
-          /[A-Z]{3,}/.test(cur) &&
-          !/^HT\.?\d?$/i.test(cur)
-        ) {
-          league = cur;
-          continue;
+        // League line ("Soccer *ENGLISH PREMIER LEAGUE" or "ENGLISH PREMIER LEAGUE")
+        if (!league) {
+          const extractedLeague = extractLeagueName(cur);
+          if (extractedLeague) {
+            league = extractedLeague;
+            continue;
+          }
         }
 
-        // Pick line (e.g. "HT.1", "HT.", "Besar", "Kecil", "Inter Miami CF", "HT-Levante UD (No.of Corners)")
-        if (!pick && cur.length >= 2) {
-          // If OCR cut off "HT.1" as "HT.", default to "HT.1" if 1X2 market
+        // Pick line (Format A: "HT.1", "Besar", "Inter Miami CF", etc.)
+        if (!pick && !oddsFromAbove && cur.length >= 2) {
           if (/^ht\.?$/i.test(cur) && /1x2/i.test(marketLabel)) {
             pick = "HT.1";
           } else {
@@ -256,42 +409,35 @@ export function parseParlaySlipText(
           : "FT";
       const marketType: MarketType = inferMarketType(marketLabel, pick);
 
-      if (odds) {
-        legs.push({
-          name: `${homeTeam} vs ${awayTeam}`,
-          homeTeam,
-          awayTeam,
-          league: league || undefined,
-          kickoff: kickoff || undefined,
-          marketLabel: marketLabel || undefined,
-          marketType,
-          period,
-          isCorners,
-          pick: pick || undefined,
-          line: lineVal,
-          odds,
-          status,
-        });
-      } else {
+      if (!pick && abovePrefix) {
+        pick =
+          resolvePrefixPick(abovePrefix, marketType, homeTeam, awayTeam) ||
+          abovePrefix;
+      }
+
+      if (!odds) {
+        missingOddsCount += 1;
         warnings.push(
           `Partai "${homeTeam} vs ${awayTeam}" terdeteksi, namun nilai odds perlu dicek manual.`
         );
-        legs.push({
-          name: `${homeTeam} vs ${awayTeam}`,
-          homeTeam,
-          awayTeam,
-          league: league || undefined,
-          kickoff: kickoff || undefined,
-          marketLabel: marketLabel || undefined,
-          marketType,
-          period,
-          isCorners,
-          pick: pick || undefined,
-          line: lineVal,
-          odds: "1.90",
-          status,
-        });
       }
+
+      legs.push({
+        name: `${homeTeam} vs ${awayTeam}`,
+        homeTeam,
+        awayTeam,
+        league: league || undefined,
+        kickoff: kickoff || undefined,
+        marketLabel: marketLabel || undefined,
+        marketType,
+        period,
+        isCorners,
+        pick: pick || undefined,
+        line: lineVal,
+        betScore,
+        odds: odds || "1.90",
+        status: statusExplicit ? status : "running",
+      });
     }
   } else {
     // Fallback generic parser: extract every `@X.XX` odds token
@@ -308,8 +454,8 @@ export function parseParlaySlipText(
     }
   }
 
-  // Cross-check calculated product against header `Odds: 94.973`
-  if (statedOdds && legs.length >= 2) {
+  // Cross-check calculated product against header `Odds: 94.973` when all legs are running/win
+  if (statedOdds && legs.length >= 2 && legs.every((l) => l.status === "running" || l.status === "win")) {
     const product = legs.reduce((acc, l) => acc * (parseFloat(l.odds) || 1), 1);
     const diffRatio = Math.abs(product - statedOdds) / statedOdds;
     if (diffRatio > 0.015) {
@@ -321,9 +467,14 @@ export function parseParlaySlipText(
 
   if (legs.length === 0) {
     warnings.push(
-      "Tidak ada odds parlay yang terbaca otomatis. Coba potong (crop) gambar fokus pada area tiket atau aktifkan AI Vision."
+      "Tidak ada partai parlay yang terbaca oleh parser lokal."
     );
   }
+
+  const confident =
+    vsIndices.length >= 2 &&
+    legs.length === vsIndices.length &&
+    missingOddsCount === 0;
 
   return {
     ticketNo,
@@ -333,5 +484,6 @@ export function parseParlaySlipText(
     rawText,
     engine,
     warnings,
+    confident,
   };
 }
